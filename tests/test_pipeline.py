@@ -132,3 +132,19 @@ def test_root_catalog_lists_the_pack(tmp_path, book_pdf):
 
     manifest = json.loads((tmp_path / "out" / "designing-data-intensive-applications" / "data" / "manifest.json").read_text())
     assert manifest["chapters"] == 6
+
+
+def test_offline_runs_make_no_network_calls(tmp_path, book_pdf, monkeypatch):
+    """--dry-run and the test suite must never reach the network.
+
+    The research stage has a plain-search fallback for when a provider has no
+    hosted web search; the offline backend has neither, so it must skip both.
+    """
+    from teaching_assistant import research
+
+    def explode(*args, **kwargs):
+        raise AssertionError("the offline backend attempted a live web search")
+
+    monkeypatch.setattr(research, "_snippet_search", explode)
+    result = run(str(book_pdf), _settings(tmp_path))
+    assert result.pack.research is not None

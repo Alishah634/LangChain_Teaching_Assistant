@@ -1,0 +1,339 @@
+# Which models does this work with?
+
+**Short answer: any chat model that can reliably return structured JSON.**
+Anthropic is the default and the tuned path, but the pipeline runs on OpenAI,
+Google Gemini, AWS Bedrock, Groq, Mistral, a local Ollama, or anything speaking
+the OpenAI API.
+
+Run `ta providers` to see what is available and what each one supports.
+
+- [What a model actually has to do](#what-a-model-actually-has-to-do)
+- [Choosing a model](#choosing-a-model)
+- [Setup per provider](#setup-per-provider)
+- [Mixing providers](#mixing-providers)
+- [Recommended configurations](#recommended-configurations)
+- [What you give up away from Anthropic](#what-you-give-up-away-from-anthropic)
+- [Running fully local](#running-fully-local)
+- [Troubleshooting by provider](#troubleshooting-by-provider)
+
+---
+
+## What a model actually has to do
+
+Three hard requirements. A model that fails any of them will not work, whatever
+its benchmark scores:
+
+1. **Structured output.** Every stage returns a validated JSON object against a
+   strict schema — some with 16 fields and nested arrays. Native structured
+   output (`json_schema`) is preferred; tool calling is the fallback. A model
+   with neither cannot drive this.
+2. **A context window that fits a chapter.** The whole design is reading one
+   chapter at a time, uninterrupted. A dense 40-page chapter is ~30k tokens, and
+   the writing stage adds the chapter drafts on top. **32k context is the
+   practical floor; 128k or more is comfortable.** Below that, chapters get
+   split into slices and quality drops.
+3. **Instruction-following over long inputs.** The triage stage is asked to be
+   decisive about what to skip. Weaker models hedge and mark everything
+   "important", which produces a plan that says "read the whole book" — exactly
+   the thing you were trying to avoid.
+
+Two soft requirements: it should be honest about uncertainty (the research and
+audit stages depend on it), and it should write prose someone wants to read.
+
+---
+
+## Choosing a model
+
+The two stages have genuinely different jobs, and you set them separately.
+
+| | Planner | Writer |
+|---|---|---|
+| `TA_PLANNER_MODEL` | `TA_WRITER_MODEL` | |
+| **Does** | Research, chapter triage, syllabus design, the coverage audit | Reads every chapter, writes every guide and deep dive |
+| **Calls** | ~4 per run | 1 per chapter + 2–4 per module |
+| **Cost share** | small | ~90% |
+| **Needs** | Judgement. Decisiveness. Willingness to say "skip this" | Throughput, long context, good prose |
+
+**This is the important consequence:** the planner is where quality comes from
+and it is cheap, because it runs a handful of times. The writer is where the
+money goes. Keeping a strong planner and downgrading the writer costs far less
+quality than downgrading both.
+
+---
+
+## Setup per provider
+
+Model names below were current when this was written; check your provider's
+docs for what exists today. The `provider:model` form is what goes in
+`TA_PLANNER_MODEL` / `TA_WRITER_MODEL` or `--planner-model` / `--writer-model`.
+
+### Anthropic (default)
+
+```bash
+pip install langchain-anthropic     # already installed
+```
+```bash
+# .env
+ANTHROPIC_API_KEY=sk-ant-...
+TA_PLANNER_MODEL=claude-opus-5
+TA_WRITER_MODEL=claude-opus-5
+```
+
+Also: `claude-sonnet-5` (cheaper, very capable), `claude-haiku-4-5` (cheapest,
+200k context). A bare name with no prefix is assumed to be Anthropic.
+
+This is the only provider where the pipeline uses adaptive thinking, reasoning
+effort (`--effort`), prompt caching, and hosted web search for the research
+stage.
+
+### OpenAI
+
+```bash
+pip install langchain-openai
+```
+```bash
+OPENAI_API_KEY=sk-...
+TA_PLANNER_MODEL=openai:gpt-5
+TA_WRITER_MODEL=openai:gpt-5
+```
+
+Native structured output, large context. Solid all-round choice.
+
+### Google Gemini (AI Studio)
+
+```bash
+pip install langchain-google-genai
+```
+```bash
+GOOGLE_API_KEY=...
+TA_PLANNER_MODEL=google:gemini-2.5-pro
+TA_WRITER_MODEL=google:gemini-2.5-flash
+```
+
+Very large context suits the whole-chapter reads, and Flash is cheap enough to
+make it a good writer model.
+
+### Google Vertex AI
+
+```bash
+pip install langchain-google-vertexai
+gcloud auth application-default login
+```
+```bash
+TA_PLANNER_MODEL=vertex:gemini-2.5-pro
+```
+
+No API key variable; it uses application default credentials.
+
+### AWS Bedrock
+
+```bash
+pip install langchain-aws
+```
+```bash
+# uses the standard AWS credential chain (env, profile, or instance role)
+AWS_REGION=us-east-1
+TA_PLANNER_MODEL=bedrock:anthropic.claude-opus-5
+TA_WRITER_MODEL=bedrock:anthropic.claude-sonnet-5
+```
+
+Note Bedrock's `anthropic.`-prefixed model ids. Structured output goes through
+tool calling here rather than the native path.
+
+### Groq
+
+```bash
+pip install langchain-groq
+```
+```bash
+GROQ_API_KEY=gsk_...
+TA_WRITER_MODEL=groq:llama-3.3-70b-versatile
+```
+
+Very fast and cheap. Watch the context window — Groq's are smaller, so raise
+concurrency and expect long chapters to be split.
+
+### Mistral
+
+```bash
+pip install langchain-mistralai
+```
+```bash
+MISTRAL_API_KEY=...
+TA_PLANNER_MODEL=mistral:mistral-large-latest
+```
+
+### Ollama (local, free)
+
+```bash
+pip install langchain-ollama
+ollama pull qwen2.5:14b
+```
+```bash
+TA_PROVIDER=ollama
+TA_PLANNER_MODEL=ollama:qwen2.5:14b
+TA_WRITER_MODEL=ollama:qwen2.5:14b
+OLLAMA_BASE_URL=http://localhost:11434    # only if not the default
+```
+
+No key, no cost. See [running fully local](#running-fully-local) for what to
+expect.
+
+### Anything OpenAI-compatible (OpenRouter, Together, vLLM, LM Studio)
+
+```bash
+pip install langchain-openai
+```
+```bash
+OPENAI_COMPATIBLE_BASE_URL=https://openrouter.ai/api/v1
+OPENAI_COMPATIBLE_API_KEY=sk-or-...
+TA_PLANNER_MODEL=openai_compatible:anthropic/claude-opus-5
+TA_WRITER_MODEL=openai_compatible:meta-llama/llama-3.3-70b-instruct
+```
+
+Structured output defaults to tool calling here, since compatibility with the
+native path varies by endpoint.
+
+---
+
+## Mixing providers
+
+The two stages are fully independent. This is the most useful thing in this
+document:
+
+```bash
+# Strong judgement where it counts, cheap throughput where the volume is
+TA_PLANNER_MODEL=anthropic:claude-opus-5
+TA_WRITER_MODEL=google:gemini-2.5-flash
+```
+
+```bash
+# Keep the book on your own hardware, buy judgement by the handful of calls
+TA_PLANNER_MODEL=openai:gpt-5
+TA_WRITER_MODEL=ollama:qwen2.5:32b
+```
+
+Or per run, without touching `.env`:
+
+```bash
+ta study book.pdf --planner-model anthropic:claude-opus-5 --writer-model groq:llama-3.3-70b-versatile
+```
+
+---
+
+## Recommended configurations
+
+| You want | Planner | Writer | Notes |
+|---|---|---|---|
+| **Best quality** | `claude-opus-5` | `claude-opus-5` | The default. Everything enabled |
+| **Balanced** | `claude-opus-5` | `claude-sonnet-5` | Most of the quality, much less cost |
+| **Cheap** | `claude-sonnet-5` | `google:gemini-2.5-flash` | Fine for surveying a book |
+| **No Anthropic** | `openai:gpt-5` | `openai:gpt-5` | Native structured output throughout |
+| **Fully local** | `ollama:qwen2.5:32b` | `ollama:qwen2.5:32b` | Free, private, slower and weaker |
+| **Hybrid** | `openai:gpt-5` | `ollama:qwen2.5:32b` | Book never leaves your machine except in triage summaries |
+| **No cost at all** | `--dry-run` | — | Placeholder text; tests the plumbing only |
+
+---
+
+## What you give up away from Anthropic
+
+The pipeline detects what each provider supports and drops the rest silently.
+Nothing breaks; some things get slightly worse. `ta doctor` prints exactly what
+is unavailable for your current configuration.
+
+| Feature | Effect when missing |
+|---|---|
+| **Adaptive thinking + effort** | The triage and audit stages reason less before answering. `--effort` is ignored |
+| **Prompt caching** | The shared prompt prefix is re-sent on every call. Costs more; changes nothing about quality |
+| **Hosted web search** | Research falls back to a plain web search whose snippets are handed to the model, then to the model's own knowledge. The brief is marked `confidence: low` when that happens |
+| **Refusal fallback** | A refused chapter fails instead of being rerouted. Rare |
+
+Native structured output vs. tool calling is handled automatically: the
+pipeline asks for the native path and downgrades to tool calling for the rest
+of the run the first time a provider rejects it.
+
+---
+
+## Running fully local
+
+It works, and it is genuinely free and private. Be realistic about the tradeoffs.
+
+**Pick for context window first, parameters second.** A 32B model with 8k
+context is worse here than a 14B with 128k, because chapters that do not fit
+get sliced and the whole design is built on reading them whole.
+
+Known-good starting points: `qwen2.5:14b` or `qwen2.5:32b`, `llama3.3:70b` if
+you have the VRAM. Whatever you choose, it must follow JSON schemas reliably.
+
+```bash
+ollama pull qwen2.5:14b
+```
+```bash
+TA_PROVIDER=ollama
+TA_PLANNER_MODEL=ollama:qwen2.5:14b
+TA_WRITER_MODEL=ollama:qwen2.5:14b
+TA_CONCURRENCY=1        # one at a time; you have one GPU
+TA_MAX_TOKENS=8000
+```
+
+Then extend the context window, because Ollama's default of 2048 is far too
+small — create a model with a larger one:
+
+```bash
+cat > Modelfile <<'EOF'
+FROM qwen2.5:14b
+PARAMETER num_ctx 32768
+EOF
+ollama create qwen2.5-32k -f Modelfile
+```
+```bash
+TA_WRITER_MODEL=ollama:qwen2.5-32k
+```
+
+**What to expect.** Slower — a 300-page book is an overnight job rather than an
+hour. Triage is the weakest part: smaller models hedge, so you get more chapters
+marked "study" than you should. The audit stage helps here, since it is a
+separate call that catches thin material, but do not raise `--attempts` beyond 3
+— if a local model cannot cover a chapter in three tries, more tries rarely fix it.
+
+**The hybrid is usually the better trade.** The planner runs ~4 times per book.
+Paying for a strong one costs very little and fixes the weakest part of a local
+setup, while the book's actual text still only goes to your local writer model.
+
+---
+
+## Troubleshooting by provider
+
+**`provider 'X' needs the 'langchain-X' package`**
+Run the `pip install` line the error gives you. `ta providers` lists them all.
+
+**`OPENAI_API_KEY is not set (needed by the planner model openai:gpt-5)`**
+The variable is missing from `.env`, or you ran from a different directory —
+`.env` is read from the current working directory. `ta doctor` confirms.
+
+**`'mymodel' is not a known provider; treating 'mymodel:v2' as a model name`**
+A warning, not an error. You either mistyped a provider prefix, or you are using
+a model whose name legitimately contains a colon (Ollama tags). Harmless in the
+second case.
+
+**Context-length / token-limit errors**
+Lower `TA_MAX_TOKENS`, and prefer a model with a bigger context window. On
+Ollama, raise `num_ctx` as shown above — the default is the usual culprit.
+
+**Structured output failures, or schema validation errors on every call**
+The model is not reliable enough at JSON schemas. The pipeline retries once and
+downgrades to tool calling automatically; if it still fails, use a stronger
+model for that stage. This is the most common reason a small local model does
+not work.
+
+**Everything is marked "study" in the triage table**
+The model is hedging rather than deciding. Use a stronger planner model — this
+is exactly the failure a cheap planner produces, and it defeats the point of the
+tool.
+
+**Rate limits**
+Lower `TA_CONCURRENCY`. The default of 4 is aimed at paid tiers.
+
+**Bedrock: `model not found`**
+Bedrock ids carry a vendor prefix (`anthropic.claude-opus-5`) and models must be
+enabled in your account, per region, before use.

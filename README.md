@@ -10,13 +10,19 @@ don't need**. Every chapter gets an explicit verdict — study, skim, reference 
 skip — with page numbers and a blunt reason, so you know what to open and what
 to leave alone.
 
-Runs as a one-off command, or as a daemon that watches a folder 24/7.
+Runs as a one-off command, or as a daemon that watches a folder 24/7. Works with
+Claude, GPT, Gemini, Bedrock, Groq, Mistral, or a local Ollama model.
 
 ```bash
 ./setup.sh                                    # install
 echo "ANTHROPIC_API_KEY=sk-ant-..." >> .env   # add your key
 ta study ~/books/ddia.pdf --goal "Get job-ready on distributed systems"
 ```
+
+📖 **[docs/USAGE.md](docs/USAGE.md)** — the full walkthrough: every command, every
+output file, and how to actually study from them.
+🤖 **[docs/MODELS.md](docs/MODELS.md)** — which models work, how to set each one
+up, and how to run it cheaply or entirely offline.
 
 ---
 
@@ -162,14 +168,26 @@ Everything is settable by flag or in `.env`:
 
 | Variable | Default | Notes |
 |---|---|---|
-| `ANTHROPIC_API_KEY` | — | required |
+| `ANTHROPIC_API_KEY` | — | or the key for whichever provider you use |
+| `TA_PROVIDER` | `anthropic` | provider used when a model name has no `provider:` prefix |
 | `TA_PLANNER_MODEL` | `claude-opus-5` | research, triage, syllabus, audit |
 | `TA_WRITER_MODEL` | `claude-opus-5` | chapter drafts and study material — the token-heavy stage |
-| `TA_EFFORT` | `high` | `low` … `max` |
+| `TA_EFFORT` | `high` | `low` … `max`, Anthropic only |
+| `TA_MAX_TOKENS` | per provider | output cap per call; lower for small-context models |
 | `TA_CONCURRENCY` | `4` | chapters/modules in parallel |
 | `TA_MAX_ATTEMPTS` | `3` | write-and-audit attempts per module |
 | `TA_OUTPUT_DIR` | `output` | point this at a shared folder to make results reachable |
 | `TA_INBOX_DIR` | `inbox` | |
+
+Models are written `provider:model`, and the two stages are independent — so a
+strong model can make the decisions while a cheap or local one does the volume:
+
+```bash
+TA_PLANNER_MODEL=anthropic:claude-opus-5     # ~4 calls per book
+TA_WRITER_MODEL=ollama:qwen2.5:14b           # one call per chapter, free
+```
+
+`ta providers` lists every provider with its install command and capabilities.
 
 **Cost.** A full book is a lot of tokens: one call per chapter, then two to four
 per module. The stable half of every prompt is marked cacheable, so the
@@ -192,10 +210,13 @@ intent rather than the output. The auditor is a distinct call with a distinct
 framing, given the drafts and the finished material and nothing about how the
 material came to be, so it evaluates what a learner would actually receive.
 
-**Why LangChain.** The model layer is isolated in `llm.py`, so the provider is
-one file's concern. Structured output uses Claude's native `json_schema` mode
-rather than forced tool calling — forced tool calls are incompatible with
-adaptive thinking, and this pipeline wants both.
+**Why the model layer is one file.** `llm.py` holds a provider registry with
+per-provider capability flags, so the pipeline asks for the good path — native
+structured output, adaptive thinking, reasoning effort, prompt caching, hosted
+web search — and silently takes the plain one where a provider cannot offer it.
+Adding a provider is a dozen lines. On Anthropic, structured output uses the
+native `json_schema` mode rather than forced tool calling, because forced tool
+calls are incompatible with adaptive thinking and this pipeline wants both.
 
 **Why ReportLab for PDFs.** It is pure Python. A daemon on a home server should
 not depend on cairo, pango or LaTeX being installed and staying installed. The
@@ -216,7 +237,7 @@ you are betting on.
 
 ```bash
 make setup    # venv + dependencies
-make test     # 41 offline tests, no API key needed
+make test     # 64 offline tests, no API key needed
 make dry      # full pipeline offline against the bundled fixture
 ```
 
@@ -224,14 +245,16 @@ The test suite runs the whole pipeline with a deterministic offline backend that
 fabricates schema-valid content and reads chapter ids back out of the prompts.
 Everything except the prose is genuinely exercised: PDF parsing, chapter
 detection, caching, rendering, PDF generation, and the daemon's failure
-handling. `tests/test_llm_contract.py` additionally asserts the shape of the
-request sent to Claude, so a dependency upgrade cannot silently drop adaptive
-thinking, reasoning effort, or strict structured output.
+handling. `tests/test_llm_contract.py` asserts the shape of the request sent to Claude, so
+a dependency upgrade cannot silently drop adaptive thinking, reasoning effort or
+strict structured output; `tests/test_providers.py` does the same for the
+non-Anthropic paths, checking that provider-specific parameters are never sent
+to a provider that would reject them.
 
 ```
 src/teaching_assistant/
 ├── ingest/       acquire.py · extract.py · outline.py
-├── llm.py        model layer: thinking, effort, caching, structured output, offline backend
+├── llm.py        provider registry, capability handling, offline backend
 ├── prompts.py    the shared cacheable prefix
 ├── drafts.py     stage 1
 ├── planner.py    stage 2
@@ -241,4 +264,8 @@ src/teaching_assistant/
 ├── pipeline.py   orchestration and caching
 ├── watch.py      the daemon
 └── cli.py
+
+docs/
+├── USAGE.md      every command, every output file, how to study from them
+└── MODELS.md     provider setup, cost control, running locally
 ```

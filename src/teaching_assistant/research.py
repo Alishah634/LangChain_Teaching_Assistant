@@ -69,7 +69,13 @@ def _gather_notes(brain, settings: Settings, source: SourceDoc, system) -> tuple
     chapter_list = "\n".join(f"- {s.label}" for s in source.segments[:40])
     ask = f"{SEARCH_INSTRUCTION}\n\nThe work: {subject}\n\nIts chapters/sections:\n{chapter_list}"
 
-    for tool in (WEB_SEARCH_TOOL, WEB_SEARCH_TOOL_LEGACY):
+    tools = (WEB_SEARCH_TOOL, WEB_SEARCH_TOOL_LEGACY) if brain.supports_server_web_search else ()
+    if not tools:
+        log.info(
+            "%s has no provider-hosted web search; using plain search instead",
+            brain.provider_for("planner").name,
+        )
+    for tool in tools:
         try:
             notes = brain.text(system=system, user=ask, role="planner", tools=[tool])
             if notes and len(notes) > 200:
@@ -77,6 +83,10 @@ def _gather_notes(brain, settings: Settings, source: SourceDoc, system) -> tuple
         except Exception as exc:  # noqa: BLE001 - fall through to the next tier
             log.warning("web_search tool unavailable (%s); trying plain search", type(exc).__name__)
             break
+
+    if getattr(brain, "offline", False):
+        # The offline backend must not reach the network, so skip plain search too.
+        return brain.text(system=system, user=ask, role="planner"), "offline"
 
     snippets = "\n\n".join(
         filter(

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import logging
+import os
 import sys
 from pathlib import Path
 
@@ -154,8 +155,13 @@ def watch(
         goal, profile, level, None, out, inbox, planner_model, writer_model, effort,
         concurrency, attempts, no_research, no_verify, no_pdf, False, None, False,
     )
-    if not settings.has_api_key():
-        console.print("[red]ANTHROPIC_API_KEY is not set.[/] Add it to .env before starting the daemon.")
+    from teaching_assistant.llm import credential_problems
+
+    problems = credential_problems(settings)
+    if problems:
+        for problem in problems:
+            console.print(f"[red]{problem}[/]")
+        console.print("Fix these in .env before starting the daemon, or run `ta doctor`.")
         raise typer.Exit(1)
 
     if once:
@@ -187,7 +193,17 @@ def serve(
 def doctor(verbose: bool = typer.Option(False, "--verbose", "-v")) -> None:
     """Check that the environment is ready to run."""
     _setup_logging(verbose)
+    from teaching_assistant.llm import (
+        DEFAULT_PROVIDER,
+        LLMError,
+        credential_problems,
+        load_chat_class,
+        parse_model_spec,
+    )
+
     settings = load_settings()
+    default_provider = os.environ.get("TA_PROVIDER", DEFAULT_PROVIDER)
+
     table = Table(title=f"teaching-assistant {__version__}", show_header=True)
     table.add_column("Check")
     table.add_column("Status")
@@ -196,32 +212,109 @@ def doctor(verbose: bool = typer.Option(False, "--verbose", "-v")) -> None:
         table.add_row(name, f"[green]ok[/] {detail}" if ok else f"[red]missing[/] {detail}")
 
     add("Python", sys.version_info >= (3, 10), f"{sys.version_info.major}.{sys.version_info.minor}")
-    for module, label in [
-        ("langchain_anthropic", "langchain-anthropic"),
-        ("pypdf", "pypdf"),
-        ("ebooklib", "EbookLib"),
-        ("bs4", "beautifulsoup4"),
-        ("reportlab", "reportlab"),
-        ("ddgs", "ddgs (web search fallback)"),
+    for module, label, hint in [
+        ("pypdf", "pypdf (PDF reading)", "pip install -r requirements.txt"),
+        ("ebooklib", "EbookLib (EPUB reading)", "pip install -r requirements.txt"),
+        ("bs4", "beautifulsoup4 (HTML)", "pip install -r requirements.txt"),
+        ("reportlab", "reportlab (PDF output)", "pip install -r requirements.txt"),
+        ("ddgs", "ddgs (web search fallback)", "optional: pip install ddgs"),
     ]:
         try:
             __import__(module)
             add(label, True)
         except ImportError:
-            add(label, False, "pip install -r requirements.txt")
+            add(label, False, hint)
 
-    add("ANTHROPIC_API_KEY", settings.has_api_key(), "" if settings.has_api_key() else "set it in .env")
+    # Each configured role, with its provider package and credentials.
+    for role, spec in (("planner", settings.planner_model), ("writer", settings.writer_model)):
+        try:
+            provider, model = parse_model_spec(spec, default_provider)
+        except LLMError as exc:
+            add(f"{role} model", False, str(exc))
+            continue
+        try:
+            load_chat_class(provider)
+            installed = True
+            detail = f"{provider.name}:{model}"
+        except LLMError as exc:
+            installed = False
+            detail = str(exc)
+        add(f"{role} model", installed, detail)
+
+    problems = credential_problems(settings)
+    add("Credentials", not problems, "; ".join(problems) if problems else "")
     add("Inbox", settings.inbox_dir.exists(), str(settings.inbox_dir))
     add("Output", settings.output_dir.exists(), str(settings.output_dir))
     console.print(table)
-    console.print(
-        f"\nPlanner model: [cyan]{settings.planner_model}[/]   "
-        f"Writer model: [cyan]{settings.writer_model}[/]   "
-        f"Effort: [cyan]{settings.effort}[/]   "
-        f"Attempts/module: [cyan]{settings.max_attempts}[/]"
-    )
-    if not settings.has_api_key():
+
+    try:
+        planner, planner_model = parse_model_spec(settings.planner_model, default_provider)
+        writer, writer_model = parse_model_spec(settings.writer_model, default_provider)
+        console.print(
+            f"\nPlanner: [cyan]{planner.name}:{planner_model}[/]   "
+            f"Writer: [cyan]{writer.name}:{writer_model}[/]   "
+            f"Effort: [cyan]{settings.effort}[/]   "
+            f"Attempts/module: [cyan]{settings.max_attempts}[/]   "
+            f"Parallelism: [cyan]{settings.concurrency}[/]"
+        )
+        missing = [
+            name
+            for name, on in [
+                ("adaptive thinking + effort", writer.adaptive_thinking),
+                ("prompt caching", writer.prompt_cache_blocks),
+                ("provider-hosted web search", planner.server_web_search),
+            ]
+            if not on
+        ]
+        if missing:
+            console.print(
+                f"[yellow]Not available on this provider:[/] {', '.join(missing)}. "
+                "The pipeline still runs; see docs/MODELS.md."
+            )
+    except LLMError:
+        pass
+
+    if problems:
         raise typer.Exit(1)
+
+
+@app.command()
+def providers() -> None:
+    """List the model providers you can use, and what each one supports."""
+    from teaching_assistant.llm import DEFAULT_PROVIDER, PROVIDERS
+
+    console.print("[bold]Model providers[/]\n")
+    for name, provider in PROVIDERS.items():
+        extras = []
+        if provider.adaptive_thinking:
+            extras.append("thinking+effort")
+        if provider.prompt_cache_blocks:
+            extras.append("prompt caching")
+        if provider.server_web_search:
+            extras.append("hosted web search")
+
+        default = " [dim](default provider)[/]" if name == DEFAULT_PROVIDER else ""
+        console.print(f"[bold cyan]{name}:<model>[/]{default}")
+        console.print(f"    install     pip install {provider.install}")
+        credential = provider.api_key_env or "provider's own default credentials"
+        if provider.base_url_env:
+            credential += f"  (+ {provider.base_url_env})"
+        console.print(f"    credential  {credential}")
+        schema = "native structured output" if provider.structured_method == "json_schema" else "tool calling"
+        console.print(f"    schema      {schema}")
+        console.print(f"    extras      {', '.join(extras) if extras else '[dim]none[/]'}")
+        if provider.notes:
+            console.print(f"    [dim]{provider.notes}[/]")
+        console.print()
+
+    console.print(
+        "Set the two stages independently:\n"
+        "  [cyan]TA_PLANNER_MODEL=anthropic:claude-opus-5[/]   (research, triage, syllabus, audit)\n"
+        "  [cyan]TA_WRITER_MODEL=ollama:qwen2.5:14b[/]         (chapter reads and study material)\n"
+        "Or for one run:\n"
+        "  [cyan]ta study book.pdf --writer-model openai:gpt-5[/]\n\n"
+        "Full guide with exact model names: [bold]docs/MODELS.md[/]"
+    )
 
 
 if __name__ == "__main__":  # pragma: no cover

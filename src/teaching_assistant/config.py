@@ -97,8 +97,11 @@ class Settings:
         }[self.profile]
         return f"a {self.level} learner focused on {aim}"
 
-    def has_api_key(self) -> bool:
-        return bool(_env("ANTHROPIC_API_KEY"))
+    def credentials_ok(self) -> bool:
+        """True if the configured providers have the credentials they need."""
+        from teaching_assistant.llm import credential_problems
+
+        return not credential_problems(self)
 
 
 def load_settings(**overrides) -> Settings:
