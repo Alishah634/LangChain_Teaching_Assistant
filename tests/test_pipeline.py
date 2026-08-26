@@ -283,3 +283,26 @@ def test_a_daily_quota_is_fatal_but_a_per_minute_limit_is_not():
     )
     assert _is_fatal(RuntimeError(daily))
     assert not _is_fatal(RuntimeError(per_minute))
+
+
+def test_upgrading_the_pipeline_discards_caches_built_by_an_older_version(tmp_path, book_pdf):
+    """Chapter ids are positional, so a re-chunk changes what every cached
+    draft refers to. Resuming onto them would silently mix two structures."""
+    import teaching_assistant.pipeline as pipeline_mod
+
+    settings = _settings(tmp_path)
+    first = run(str(book_pdf), settings)
+    drafts_dir = first.out_dir / ".cache" / "drafts"
+    assert list(drafts_dir.glob("*.json"))
+    (drafts_dir / "s01.json").write_text('{"deliberately": "corrupt"}')
+
+    monkey = pipeline_mod.CACHE_VERSION + 1
+    pipeline_mod.CACHE_VERSION = monkey
+    try:
+        second = run(str(book_pdf), settings)
+    finally:
+        pipeline_mod.CACHE_VERSION = monkey - 1
+
+    # Rebuilt from scratch, so the corrupt entry is gone and output is complete.
+    assert second.manifest["modules"] >= 1
+    assert '"deliberately"' not in (second.out_dir / ".cache" / "drafts" / "s01.json").read_text()

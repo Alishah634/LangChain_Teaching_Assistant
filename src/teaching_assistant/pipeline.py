@@ -52,6 +52,11 @@ log = logging.getLogger(__name__)
 
 Progress = Callable[[str, str], None]
 
+# Bumped whenever a change alters what the cached stages would contain - chapter
+# detection, schemas, prompts. Without it, upgrading leaves a user resuming onto
+# output the new code would never have produced, which is worse than no cache.
+CACHE_VERSION = 2
+
 
 # Small containers so cached lists round-trip through JSON like every other model.
 
@@ -179,12 +184,15 @@ def run(source: str, settings: Settings, progress: Progress | None = None) -> Pi
     # -- extract & chunk by chapter ---------------------------------------
     ingest_cache = _Cache(work, enabled=not settings.force)
     stamp = work / "fingerprint.txt"
-    if stamp.exists() and stamp.read_text().strip() != fingerprint:
-        # The file behind this source changed; nothing cached for it is valid.
-        log.info("source file changed, clearing its cache")
+    current_stamp = f"{fingerprint}:v{CACHE_VERSION}"
+    stale = stamp.exists() and stamp.read_text().strip() != current_stamp
+    if stale:
+        # Either the file changed or this version chunks it differently; in both
+        # cases nothing cached for it can be trusted.
+        log.info("source or pipeline version changed, re-reading from scratch")
         for path in work.glob("*.json"):
             path.unlink()
-    stamp.write_text(fingerprint)
+    stamp.write_text(current_stamp)
 
     text_path = work / "text.txt"
     doc = ingest_cache.load("source_doc", SourceDoc)
@@ -213,6 +221,16 @@ def run(source: str, settings: Settings, progress: Progress | None = None) -> Pi
     out_dir = settings.output_dir / slugify(doc.title)
     if settings.force and out_dir.exists():
         shutil.rmtree(out_dir / ".cache", ignore_errors=True)
+
+    # Chapter ids are positional, so a re-chunk makes every cached draft and
+    # module refer to something else. Discard them rather than mixing.
+    version_stamp = out_dir / ".cache" / "version.txt"
+    if stale or (version_stamp.exists() and version_stamp.read_text().strip() != str(CACHE_VERSION)):
+        log.info("discarding cached drafts and modules built by an older version")
+        shutil.rmtree(out_dir / ".cache", ignore_errors=True)
+    version_stamp.parent.mkdir(parents=True, exist_ok=True)
+    version_stamp.write_text(str(CACHE_VERSION))
+
     cache = _Cache(out_dir / ".cache", enabled=not settings.force)
 
     brain = build_brain(settings)
