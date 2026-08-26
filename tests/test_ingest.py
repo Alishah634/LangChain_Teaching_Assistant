@@ -100,3 +100,83 @@ def test_a_heading_that_cleans_away_still_gets_a_segment_title(book_pdf):
     # Segment titles keep the placeholder; only the scan path needed "" .
     doc = _doc(book_pdf)
     assert all(segment.title for segment in doc.segments)
+
+
+# --------------------------------------------------------------------------
+# Outline depth selection
+# --------------------------------------------------------------------------
+
+
+def test_chapters_are_found_below_part_level(parts_book_pdf):
+    """Regression: a real textbook produced 5 front-matter "chapters" and one
+    segment holding 390,000 characters.
+
+    Depth was chosen by entry count - level 1 had 16 entries, "enough", so the
+    search stopped there. But level 1 was Parts; the chapters were one level
+    down. Depth is now chosen by the size of the segments it produces.
+    """
+    doc = _doc(parts_book_pdf)
+    assert doc.outline_source == "document-toc"
+
+    titles = [segment.title for segment in doc.segments]
+    assert all(title.startswith("Chapter") for title in titles), titles
+    assert len(doc.segments) == 12
+
+
+def test_no_chapter_is_large_enough_to_need_slicing(parts_book_pdf):
+    from teaching_assistant.ingest.outline import MAX_SEGMENT_CHARS
+
+    doc = _doc(parts_book_pdf)
+    oversized = [s.title for s in doc.segments if (s.char_end - s.char_start) > MAX_SEGMENT_CHARS]
+    assert not oversized, f"these would each cost several calls to read: {oversized}"
+
+
+def test_front_and_back_matter_are_not_drafted(parts_book_pdf):
+    """Each dropped section is a model call saved and a junk chapter avoided."""
+    doc = _doc(parts_book_pdf)
+    titles = " | ".join(s.title.lower() for s in doc.segments)
+    for boilerplate in ("title page", "copyright", "dedication", "contents", "index"):
+        assert boilerplate not in titles
+
+
+def test_boilerplate_removal_never_guts_a_document():
+    from teaching_assistant.ingest.outline import _Heading, _drop_boilerplate
+
+    # Everything looks like boilerplate: keep it all rather than return nothing.
+    headings = [
+        _Heading(title="Contents", number="", level=1, offset=0),
+        _Heading(title="Index", number="", level=1, offset=100),
+        _Heading(title="Copyright", number="", level=1, offset=200),
+    ]
+    assert _drop_boilerplate(list(headings), 300) == headings
+
+
+def test_a_chapter_named_like_boilerplate_mid_document_is_kept():
+    from teaching_assistant.ingest.outline import _Heading, _drop_boilerplate
+
+    headings = [
+        _Heading(title="Title Page", number="", level=1, offset=0),
+        _Heading(title="Chapter 1", number="", level=1, offset=1_000),
+        _Heading(title="Chapter 2", number="", level=1, offset=25_000),
+        # Mid-document, so not front or back matter despite the name.
+        _Heading(title="Index Notation and Tensors", number="", level=1, offset=50_000),
+        _Heading(title="Chapter 4", number="", level=1, offset=65_000),
+        _Heading(title="Chapter 5", number="", level=1, offset=80_000),
+        _Heading(title="Index", number="", level=1, offset=99_000),
+    ]
+    kept = [h.title for h in _drop_boilerplate(headings, 100_000)]
+    assert "Index Notation and Tensors" in kept
+    assert "Title Page" not in kept
+    assert "Index" not in kept
+
+
+def test_a_part_divider_yields_to_the_chapter_that_follows_it():
+    from teaching_assistant.ingest.outline import _Heading, _dedupe_sorted
+
+    kept = _dedupe_sorted([
+        _Heading(title="Part I", number="", level=1, offset=1_000),
+        _Heading(title="Chapter 1", number="", level=2, offset=1_050),
+        _Heading(title="Chapter 2", number="", level=2, offset=40_000),
+    ])
+    assert [h.title for h in kept] == ["Chapter 1", "Chapter 2"]
+    assert kept[0].offset == 1_000, "the segment should still start at the divider"

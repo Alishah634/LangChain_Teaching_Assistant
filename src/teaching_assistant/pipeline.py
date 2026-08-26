@@ -125,6 +125,36 @@ class _Cache:
         (directory / f"{key}.json").write_text(model.model_dump_json(indent=2), encoding="utf-8")
 
 
+def estimate_requests(doc: SourceDoc, settings: Settings) -> tuple[int, int]:
+    """Roughly how many model calls this book will take, as (best case, typical).
+
+    Worth knowing before starting: free tiers are often capped per day, and
+    finding that out at chapter 12 wastes the whole allowance.
+    """
+    from teaching_assistant.drafts import CHUNK_CHARS, SINGLE_CALL_CHARS
+
+    drafts = 0
+    for segment in doc.segments:
+        length = segment.char_end - segment.char_start
+        if length <= SINGLE_CALL_CHARS:
+            drafts += 1
+        else:
+            # Sliced chapters cost one call per slice plus one to merge them.
+            drafts += -(-length // CHUNK_CHARS) + 1
+
+    modules = max(3, len(doc.segments) // 3)
+    if settings.max_guides:
+        modules = min(modules, settings.max_guides)
+
+    per_module = 2 + (1 if settings.verify else 0)  # guide + deep dive + audit
+    overhead = (1 if settings.research else 0) + 2  # research + triage + syllabus
+
+    best = overhead + drafts + modules * per_module
+    # A typical run has the audit reject a minority of modules once.
+    typical = best + (modules // 3) * per_module if settings.verify else best
+    return best, typical
+
+
 def _noop(stage: str, message: str) -> None:
     log.info("[%s] %s", stage, message)
 
@@ -176,6 +206,8 @@ def run(source: str, settings: Settings, progress: Progress | None = None) -> Pi
         f"{doc.title} — {len(doc.segments)} chapters, {doc.word_count:,} words "
         f"(structure via {doc.outline_source})",
     )
+    best, typical = estimate_requests(doc, settings)
+    say("extract", f"this will take roughly {best}-{typical} model requests")
 
     # -- output location ---------------------------------------------------
     out_dir = settings.output_dir / slugify(doc.title)

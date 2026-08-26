@@ -23,16 +23,32 @@ Run `ta providers` to see what is available and what each one supports.
 
 Two genuinely free routes. Neither needs a paid account.
 
-### Google AI Studio (recommended)
+### First, the honest version
 
-A free API key with a real free tier, and a 1M-token context window — which
-matters here, because the whole design rests on reading a chapter whole.
+Free hosted tiers are capped **per day**, and a full book needs roughly
+**40-80 requests** — one per chapter, plus a few per module. Some models allow
+only 20 requests a day, which will not finish a textbook.
+
+Before committing to a provider, check its per-model daily limit. `ta study`
+prints its own estimate before making any call:
+
+```
+extract  Fundamentals of Aerodynamics — 21 chapters, 389,465 words
+extract  this will take roughly 48-54 model requests
+```
+
+If that exceeds your daily allowance you have three good options, and the run
+is resumable either way — completed chapters are cached, so re-running after a
+quota reset picks up where it stopped.
+
+### Google AI Studio
+
+Free key at **https://aistudio.google.com/apikey**, and a large context window,
+which suits reading a chapter whole.
 
 ```bash
 pip install -e ".[google]"                 # or: pip install langchain-google-genai
 ```
-
-Get a key at **https://aistudio.google.com/apikey**, then in `.env`:
 
 ```bash
 GOOGLE_API_KEY=...
@@ -42,20 +58,17 @@ TA_WRITER_MODEL=google:gemini-2.5-flash
 TA_CONCURRENCY=1
 ```
 
-`TA_CONCURRENCY=1` matters: the free tier is rate-limited per minute, and the
-default of 4 will trip it on a long book. Current limits are at
-https://ai.google.dev/gemini-api/docs/rate-limits.
+**Check the daily limit for the model you pick** at
+https://ai.dev/rate-limit — they differ enormously between models, and the
+newest model usually has the *smallest* free allowance. Lighter and older
+models (`-flash`, `-flash-lite`) generally allow far more requests per day than
+the current flagship.
 
-For a better plan at the same price, use Pro for the handful of planning calls
-and Flash for the per-chapter volume:
+`TA_CONCURRENCY=1` matters: free tiers are also capped per minute.
 
-```bash
-TA_PLANNER_MODEL=google:gemini-2.5-pro     # ~4 calls per book
-TA_WRITER_MODEL=google:gemini-2.5-flash    # one call per chapter
-```
-
-Start with `--max-modules 2` on a large book to check the triage is targeting
-what you asked for before committing to the whole thing.
+When a daily allowance runs out mid-run, the pipeline stops immediately and
+says so rather than burning retries. Re-run the same command after the reset
+(usually midnight Pacific) and it resumes from the cache.
 
 ### Ollama (free, local, private)
 
@@ -64,9 +77,13 @@ your hardware runs. See [running fully local](#running-fully-local).
 
 ### Not free, but nearly
 
-Groq's free tier is fast; its context windows are smaller, so long chapters get
-split. OpenRouter carries some `:free` models via the `openai_compatible`
-provider.
+Groq's free tier is fast and its daily allowance is generous; its context
+windows are smaller, so long chapters may get split. OpenRouter carries some
+`:free` models via the `openai_compatible` provider.
+
+And be clear about the alternative: a full book on a paid model costs a few
+dollars at most. If a daily quota is the only thing standing between you and a
+finished study pack, that is usually the cheaper resource to spend.
 
 ---
 
@@ -385,6 +402,13 @@ tool.
 
 **Rate limits**
 Lower `TA_CONCURRENCY`. The default of 4 is aimed at paid tiers.
+
+**"You exceeded your current quota" / RESOURCE_EXHAUSTED**
+Check whether it is the per-minute or the per-day limit — the `quotaId` in the
+error says which. Per-minute: lower `TA_CONCURRENCY`. Per-day: the pipeline
+stops rather than burning retries; re-run after the reset and it resumes from
+the cache, or switch to a model with a larger allowance (see
+[Running it for free](#running-it-for-free)).
 
 **Bedrock: `model not found`**
 Bedrock ids carry a vendor prefix (`anthropic.claude-opus-5`) and models must be

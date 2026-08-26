@@ -249,3 +249,37 @@ def test_fatal_errors_are_classified_apart_from_transient_ones():
     ]
     assert all(_is_fatal(RuntimeError(m)) for m in fatal)
     assert not any(_is_fatal(RuntimeError(m)) for m in transient)
+
+
+def test_request_estimate_is_reported_before_any_model_call(tmp_path, book_pdf):
+    """A free tier capped per day should not be discovered at chapter 12."""
+    from teaching_assistant.config import load_settings as _load
+    from teaching_assistant.ingest import build_source_doc, extract
+    from teaching_assistant.pipeline import estimate_requests
+
+    doc = build_source_doc(extract(book_pdf), origin="f", sha256="x", filename_hint="b")
+    best, typical = estimate_requests(doc, _load())
+    assert 0 < best <= typical
+    # Every chapter costs at least one call, plus research, triage and syllabus.
+    assert best >= len(doc.segments) + 3
+
+    seen = []
+    run(str(book_pdf), _settings(tmp_path), lambda stage, msg: seen.append(msg))
+    assert any("model requests" in message for message in seen)
+
+
+def test_a_daily_quota_is_fatal_but_a_per_minute_limit_is_not():
+    """Both arrive as 429; only one is worth retrying."""
+    from teaching_assistant.llm import _is_fatal
+
+    daily = (
+        "429 RESOURCE_EXHAUSTED {'error': {'message': 'You exceeded your current quota', "
+        "'details': [{'quotaId': 'GenerateRequestsPerDayPerProjectPerModel-FreeTier', "
+        "'quotaValue': '20'}]}}"
+    )
+    per_minute = (
+        "429 RESOURCE_EXHAUSTED {'error': {'message': 'Quota exceeded for metric: "
+        "generativelanguage.googleapis.com/generate_content_requests_per_minute'}}"
+    )
+    assert _is_fatal(RuntimeError(daily))
+    assert not _is_fatal(RuntimeError(per_minute))

@@ -18,3 +18,10 @@ def paper_pdf() -> Path:
 @pytest.fixture
 def book_txt() -> Path:
     return FIXTURES / "sample_book.txt"
+
+
+@pytest.fixture
+def parts_book_pdf() -> Path:
+    """A book whose outline level 1 is Parts, with chapters one level down,
+    plus the usual front and back matter. Mirrors a real textbook."""
+    return FIXTURES / "parts_book.pdf"

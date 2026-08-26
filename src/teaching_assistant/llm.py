@@ -256,13 +256,12 @@ class FatalLLMError(LLMError):
 
 
 # Substrings that mean "every subsequent call will fail the same way".
-# Rate limits are deliberately absent: those are transient and worth retrying.
+# Per-minute rate limits are deliberately absent: those are transient.
 _FATAL_MARKERS = (
     "credit balance",
     "billing",
     "insufficient_quota",
     "insufficient quota",
-    "exceeded your current quota",
     "invalid api key",
     "invalid_api_key",
     "incorrect api key",
@@ -274,10 +273,29 @@ _FATAL_MARKERS = (
     "access denied",
 )
 
+# A daily quota is spent until tomorrow, so retrying is pointless - but it
+# arrives as the same 429 as a per-minute limit, which is very much worth
+# retrying. The quota id is what separates them.
+_DAILY_QUOTA_MARKERS = (
+    "perday",
+    "per day",
+    "requestsperday",
+    "daily limit",
+    "free_tier_requests",
+)
+
+
+def _is_daily_quota(message: str) -> bool:
+    return any(marker in message for marker in _DAILY_QUOTA_MARKERS)
+
 
 def _is_fatal(exc: Exception) -> bool:
     message = str(exc).lower()
     if any(marker in message for marker in _FATAL_MARKERS):
+        return True
+    if ("429" in message or "resource_exhausted" in message or "quota" in message) and _is_daily_quota(
+        message
+    ):
         return True
     status = getattr(exc, "status_code", None) or getattr(exc, "code", None)
     return status in (401, 403)
@@ -673,6 +691,26 @@ class Brain:
 
 def _fatal_message(provider: Provider, exc: Exception) -> str:
     """Explain the failure and point at the ways out of it."""
+    if _is_daily_quota(str(exc).lower()):
+        return "\n".join(
+            [
+                f"{provider.name}: this model's free daily request allowance is spent.",
+                f"  {exc}",
+                "",
+                "A book needs roughly one request per chapter plus a few per module -",
+                "typically 40-80 for a full book, so a 20-a-day allowance will not finish one.",
+                "",
+                "Options:",
+                "  - Wait for the quota to reset (usually midnight Pacific) and re-run the",
+                "    same command; completed chapters are cached, so it resumes.",
+                "  - Use a model with a larger free allowance. Check the per-model limits at",
+                "    https://ai.dev/rate-limit - the older and lighter models generally allow",
+                "    far more per day than the newest one.",
+                "  - Run locally with Ollama, which has no quota at all. See docs/MODELS.md.",
+                "  - Put a few dollars of credit on any paid provider; a full book is cheap.",
+            ]
+        )
+
     lines = [f"{provider.name} refused the request and will refuse every retry:", f"  {exc}", ""]
     if provider.name == "anthropic":
         lines.append("Add credit at https://console.anthropic.com/settings/billing")

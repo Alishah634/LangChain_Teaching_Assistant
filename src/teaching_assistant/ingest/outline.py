@@ -9,16 +9,36 @@ Three strategies, tried in order:
 
 from __future__ import annotations
 
+import logging
 import re
 from dataclasses import dataclass
 
 from teaching_assistant.ingest.extract import RawDoc
 from teaching_assistant.models import Segment, SourceDoc
 
+log = logging.getLogger(__name__)
+
 MIN_SEGMENT_WORDS = 250
-MAX_SEGMENTS = 60
+MAX_SEGMENTS = 90
 TARGET_MIN_SEGMENTS = 4
 FALLBACK_SLICE_WORDS = 3000
+
+# A chapter longer than this has to be read in slices, which costs several calls
+# and reads worse than one whole-chapter pass. When a book's outline offers a
+# deeper level whose entries fit, that level is the better choice.
+MAX_SEGMENT_CHARS = 150_000
+# Below this a "chapter" is a stub - a title page, a part divider, a stray bookmark.
+MIN_SEGMENT_CHARS = 4_000
+
+# Structural furniture: real bookmarks, but nothing to teach from. Drafting each
+# of these costs a model call and produces a chapter nobody wanted.
+BOILERPLATE = re.compile(
+    r"^(cover|front\s*matter|back\s*matter|half\s*title|title\s*page|copyright|"
+    r"colophon|dedication|contents|table of contents|list of (figures|tables|symbols|"
+    r"abbreviations)|about the author|about the editors?|acknowledg|praise for|"
+    r"endorsements|index|bibliography|permissions|credits)\b",
+    re.IGNORECASE,
+)
 
 # Lines that are structural furniture rather than the work's actual title.
 FRONT_MATTER = re.compile(
@@ -66,11 +86,19 @@ class _Heading:
 
 
 def _dedupe_sorted(headings: list[_Heading], min_gap: int = 400) -> list[_Heading]:
-    """Drop headings that do not meaningfully advance through the text."""
-    headings.sort(key=lambda h: h.offset)
+    """Drop headings that do not meaningfully advance through the text.
+
+    When two collide - typically a part divider immediately followed by its
+    first chapter - the more specific one wins, so the segment is labelled
+    "Chapter 1" rather than "Part I".
+    """
+    headings = sorted(headings, key=lambda h: h.offset)
     kept: list[_Heading] = []
     for heading in headings:
         if kept and heading.offset - kept[-1].offset < min_gap:
+            if heading.level > kept[-1].level:
+                heading.offset = kept[-1].offset
+                kept[-1] = heading
             continue
         kept.append(heading)
     return kept
@@ -97,22 +125,92 @@ def _headings_from_toc(raw: RawDoc) -> list[_Heading]:
     if len(resolved) < TARGET_MIN_SEGMENTS:
         return []
 
-    # Deepen until we have enough segments, but stop before the TOC turns into
-    # a list of every sub-sub-heading in the book.
+    # Pick the outline depth by the *size* of the chapters it produces, not by
+    # how many there are. A book whose level 1 is "Part I / Part II" yields a
+    # handful of enormous segments; its real chapters live one level down.
     levels = sorted({h.level for h in resolved})
-    chosen = levels[0]
+    best: tuple[float, list[_Heading], list[str]] | None = None
     for level in levels:
-        count = sum(1 for h in resolved if h.level <= level)
-        chosen = level
-        if count >= 8:
+        selected = _dedupe_sorted([h for h in resolved if h.level <= level])
+        # Boilerplate is removed before scoring: title pages and part dividers
+        # exist at every depth and would otherwise punish the deeper, better one.
+        dropped: list[str] = []
+        selected = _drop_boilerplate(selected, len(raw.text), report=dropped)
+        if len(selected) < TARGET_MIN_SEGMENTS:
+            continue
+        if len(selected) > MAX_SEGMENTS:
             break
-        if count > MAX_SEGMENTS:
-            break
+        score = _score_depth(selected, len(raw.text))
+        # `>=` so that when two depths are equally good, the finer one wins.
+        if best is None or score >= best[0]:
+            best = (score, selected, dropped)
 
-    selected = [h for h in resolved if h.level <= chosen]
-    if len(selected) > MAX_SEGMENTS and chosen > levels[0]:
-        selected = [h for h in resolved if h.level <= levels[0]]
-    return _dedupe_sorted(selected)
+    if best is None:
+        return _drop_boilerplate(
+            _dedupe_sorted([h for h in resolved if h.level <= levels[0]]), len(raw.text)
+        )
+    if best[2]:
+        log.info(
+            "skipping %d section(s) with nothing to teach: %s",
+            len(best[2]), ", ".join(best[2][:8]),
+        )
+    return best[1]
+
+
+def _segment_spans(headings: list[_Heading], text_length: int) -> list[int]:
+    """Character length of the segment each heading would open."""
+    spans = []
+    for index, heading in enumerate(headings):
+        end = headings[index + 1].offset if index + 1 < len(headings) else text_length
+        spans.append(max(0, end - heading.offset))
+    return spans
+
+
+def _score_depth(headings: list[_Heading], text_length: int) -> float:
+    """How good a set of chapter boundaries this is. Higher is better.
+
+    Oversized segments are weighted heavily: one is a chapter that must be read
+    in slices, which costs several calls and reads worse than a single pass.
+    Undersized ones are mildly bad - stubs and part dividers - and a very long
+    list of segments is mildly bad too.
+    """
+    spans = _segment_spans(headings, text_length)
+    oversized = sum(1 for span in spans if span > MAX_SEGMENT_CHARS)
+    undersized = sum(1 for span in spans if span < MIN_SEGMENT_CHARS)
+    # `_merge_small` folds undersized segments into their neighbour later, so they
+    # are a minor blemish. An oversized one is not recoverable: it must be sliced.
+    score = -8.0 * oversized - 0.3 * undersized
+    score -= 0.25 * max(0, len(headings) - 45)
+    return score
+
+
+def _drop_boilerplate(
+    headings: list[_Heading], text_length: int, report: list[str] | None = None
+) -> list[_Heading]:
+    """Remove front and back matter that has nothing to teach.
+
+    Guarded by position as well as title, so a chapter that merely starts with
+    a matching word is never dropped, and never applied if it would gut the
+    document.
+    """
+    if len(headings) <= TARGET_MIN_SEGMENTS or text_length <= 0:
+        return headings
+
+    kept: list[_Heading] = []
+    dropped: list[str] = []
+    for heading in headings:
+        position = heading.offset / text_length
+        title = _clean_title(heading.title)
+        if BOILERPLATE.match(title) and (position < 0.20 or position > 0.75):
+            dropped.append(title)
+            continue
+        kept.append(heading)
+
+    if len(kept) < TARGET_MIN_SEGMENTS:
+        return headings
+    if report is not None:
+        report[:] = dropped
+    return kept
 
 
 def _headings_from_regex(text: str) -> list[_Heading]:
@@ -255,7 +353,7 @@ def build_source_doc(
     headings = _headings_from_toc(raw)
     outline_source = "document-toc"
     if not headings:
-        headings = _headings_from_regex(raw.text)
+        headings = _drop_boilerplate(_headings_from_regex(raw.text), len(raw.text))
         outline_source = "heuristic"
     if not headings:
         headings = _fallback_slices(raw.text)

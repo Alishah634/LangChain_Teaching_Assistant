@@ -42,8 +42,15 @@ def _setup_logging(verbose: bool) -> None:
         datefmt="%H:%M:%S",
         handlers=[RichHandler(console=console, rich_tracebacks=True, show_path=verbose, markup=False)],
     )
+    if verbose:
+        return
+    # Provider SDKs are extremely chatty at INFO (per-engine search failures,
+    # per-call notices, per-retry lines) and drown out the pipeline's own
+    # progress. `--verbose` turns them back on.
     for noisy in ("httpx", "httpcore", "urllib3", "anthropic", "primp", "ddgs", "duckduckgo_search"):
         logging.getLogger(noisy).setLevel(logging.WARNING)
+    for very_noisy in ("google_genai", "google.genai", "google.auth", "langchain_google_genai"):
+        logging.getLogger(very_noisy).setLevel(logging.ERROR)
 
 
 def _progress(stage: str, message: str) -> None:
