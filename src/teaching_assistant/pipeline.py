@@ -32,7 +32,7 @@ from teaching_assistant.drafts import draft_all_chapters
 from teaching_assistant.guides import ModuleMaterial, build_all_modules
 from teaching_assistant.ingest import acquire, build_source_doc, extract
 from teaching_assistant.ingest.acquire import source_fingerprint
-from teaching_assistant.llm import build_brain
+from teaching_assistant.llm import FatalLLMError, build_brain
 from teaching_assistant.models import (
     ChapterDraft,
     CoverageReport,
@@ -194,6 +194,9 @@ def run(source: str, settings: Settings, progress: Progress | None = None) -> Pi
             try:
                 research = research_source(brain, settings, doc)
                 cache.save("research", research)
+            except FatalLLMError:
+                # Research is optional; a provider that refuses everything is not.
+                raise
             except Exception as exc:  # noqa: BLE001 - research is an enhancement, not a gate
                 log.error("research failed, continuing without it: %s", exc)
                 research = None

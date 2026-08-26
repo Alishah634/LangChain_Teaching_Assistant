@@ -246,6 +246,43 @@ class LLMError(RuntimeError):
     """A model call failed in a way the pipeline cannot paper over."""
 
 
+class FatalLLMError(LLMError):
+    """The provider will refuse every call, so there is no point continuing.
+
+    Billing, credentials and permissions fail the same way on call one and call
+    two hundred. Retrying a book's worth of chapters against a dead key wastes
+    the user's time and buries the one line that explains the problem.
+    """
+
+
+# Substrings that mean "every subsequent call will fail the same way".
+# Rate limits are deliberately absent: those are transient and worth retrying.
+_FATAL_MARKERS = (
+    "credit balance",
+    "billing",
+    "insufficient_quota",
+    "insufficient quota",
+    "exceeded your current quota",
+    "invalid api key",
+    "invalid_api_key",
+    "incorrect api key",
+    "api key not valid",
+    "authentication",
+    "unauthorized",
+    "permission denied",
+    "permission_denied",
+    "access denied",
+)
+
+
+def _is_fatal(exc: Exception) -> bool:
+    message = str(exc).lower()
+    if any(marker in message for marker in _FATAL_MARKERS):
+        return True
+    status = getattr(exc, "status_code", None) or getattr(exc, "code", None)
+    return status in (401, 403)
+
+
 def supports_adaptive(model: str) -> bool:
     return model.startswith(ADAPTIVE_PREFIXES)
 
@@ -597,6 +634,8 @@ class Brain:
                 ]
             except Exception as exc:  # noqa: BLE001
                 last_error = exc
+                if _is_fatal(exc):
+                    raise FatalLLMError(_fatal_message(self.provider_for(role), exc)) from exc
                 if self._method[role] == "json_schema" and self._is_structured_output_error(exc):
                     log.warning(
                         "%s rejected native structured output; falling back to tool calling for this run",
@@ -623,8 +662,34 @@ class Brain:
             client = self._client(role, with_fallback)
             return client.bind_tools(tools) if tools else client
 
-        response = self._invoke(runnable_for, messages, role)
+        try:
+            response = self._invoke(runnable_for, messages, role)
+        except Exception as exc:  # noqa: BLE001
+            if _is_fatal(exc):
+                raise FatalLLMError(_fatal_message(self.provider_for(role), exc)) from exc
+            raise
         return _message_text(response)
+
+
+def _fatal_message(provider: Provider, exc: Exception) -> str:
+    """Explain the failure and point at the ways out of it."""
+    lines = [f"{provider.name} refused the request and will refuse every retry:", f"  {exc}", ""]
+    if provider.name == "anthropic":
+        lines.append("Add credit at https://console.anthropic.com/settings/billing")
+    elif provider.api_key_env:
+        lines.append(f"Check {provider.api_key_env} is set to a valid, funded key.")
+    lines += [
+        "",
+        "To run without paying, switch provider - Google AI Studio has a free tier:",
+        "  pip install langchain-google-genai",
+        "  export GOOGLE_API_KEY=...        # free key: https://aistudio.google.com/apikey",
+        "  ta study <book> --planner-model google:gemini-2.5-flash \\",
+        "                  --writer-model google:gemini-2.5-flash --concurrency 1",
+        "",
+        "Or run entirely on your own machine with Ollama. See docs/MODELS.md,",
+        "and `ta providers` for every option.",
+    ]
+    return "\n".join(lines)
 
 
 def _env_provider() -> str:

@@ -20,7 +20,7 @@ from concurrent.futures import ThreadPoolExecutor, as_completed
 from typing import Callable
 
 from teaching_assistant.config import Settings
-from teaching_assistant.llm import cached_system
+from teaching_assistant.llm import FatalLLMError, cached_system
 from teaching_assistant.models import ChapterDraft, ChunkNotes, ResearchBrief, Segment, SourceDoc
 from teaching_assistant.prompts import stable_system
 
@@ -175,6 +175,11 @@ def draft_all_chapters(
             segment = futures[future]
             try:
                 draft = future.result()
+            except FatalLLMError:
+                # Credentials or billing: every remaining chapter would fail the
+                # same way, so stop now rather than repeating it per chapter.
+                pool.shutdown(wait=False, cancel_futures=True)
+                raise
             except Exception as exc:  # noqa: BLE001 - one bad chapter must not lose the rest
                 log.error("failed to draft chapter %s (%s): %s", segment.id, segment.title, exc)
                 continue

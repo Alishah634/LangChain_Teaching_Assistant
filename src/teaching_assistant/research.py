@@ -12,7 +12,7 @@ from __future__ import annotations
 import logging
 
 from teaching_assistant.config import Settings
-from teaching_assistant.llm import cached_system
+from teaching_assistant.llm import FatalLLMError, cached_system
 from teaching_assistant.models import ResearchBrief, SourceDoc
 from teaching_assistant.prompts import ROLE, learner_block, source_block
 
@@ -80,6 +80,10 @@ def _gather_notes(brain, settings: Settings, source: SourceDoc, system) -> tuple
             notes = brain.text(system=system, user=ask, role="planner", tools=[tool])
             if notes and len(notes) > 200:
                 return notes, "claude-web-search"
+        except FatalLLMError:
+            # Billing or credentials: the fallback tiers would fail the same way,
+            # and swallowing it here would defeat failing fast.
+            raise
         except Exception as exc:  # noqa: BLE001 - fall through to the next tier
             log.warning("web_search tool unavailable (%s); trying plain search", type(exc).__name__)
             break

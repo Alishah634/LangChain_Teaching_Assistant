@@ -178,9 +178,14 @@ def _merge_small(segments: list[Segment]) -> list[Segment]:
 
 
 def _clean_title(title: str) -> str:
+    """Tidy a heading. Returns "" for anything that cleans away to nothing.
+
+    Deliberately has no fallback text: callers scan candidate lines through this
+    and need to be able to tell "nothing here" from a real title.
+    """
     title = re.sub(r"\s+", " ", title).strip(" .:-–—")
     title = re.sub(r"\.{2,}\s*\d+$", "", title).strip()  # dotted TOC leaders
-    return title[:120] or "Untitled section"
+    return title[:120]
 
 
 def _segments_from_headings(raw: RawDoc, headings: list[_Heading]) -> list[Segment]:
@@ -195,7 +200,7 @@ def _segments_from_headings(raw: RawDoc, headings: list[_Heading]) -> list[Segme
             Segment(
                 id=f"s{index + 1:02d}",
                 number=heading.number,
-                title=_clean_title(heading.title),
+                title=_clean_title(heading.title) or "Untitled section",
                 level=heading.level,
                 char_start=start,
                 char_end=end,

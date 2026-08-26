@@ -20,7 +20,7 @@ from concurrent.futures import ThreadPoolExecutor, as_completed
 from dataclasses import dataclass
 
 from teaching_assistant.config import Settings
-from teaching_assistant.llm import cached_system
+from teaching_assistant.llm import FatalLLMError, cached_system
 from teaching_assistant.models import (
     ChapterDraft,
     CoverageReport,
@@ -227,6 +227,8 @@ def build_module(
 
         try:
             report = verify_module(brain, settings, source, module, module_drafts, guide, deep_dive)
+        except FatalLLMError:
+            raise
         except Exception as exc:  # noqa: BLE001 - a failed audit must not discard good material
             log.warning("module %d: audit failed (%s); keeping the material unaudited", module.order, exc)
             return ModuleMaterial(guide=guide, deep_dive=deep_dive, coverage=None, attempts=attempt, accepted=False)
@@ -295,6 +297,9 @@ def build_all_modules(
                 module = futures[future]
                 try:
                     material = future.result()
+                except FatalLLMError:
+                    pool.shutdown(wait=False, cancel_futures=True)
+                    raise
                 except Exception as exc:  # noqa: BLE001 - one bad module must not lose the rest
                     log.error("failed to build module %d (%s): %s", module.order, module.title, exc)
                     continue

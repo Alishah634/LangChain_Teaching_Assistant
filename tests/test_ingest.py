@@ -59,3 +59,44 @@ def test_clean_title_strips_toc_dot_leaders_and_trailing_punctuation():
     assert _clean_title("Replication.........151") == "Replication"
     assert _clean_title("  Chapter 5:  Replication  ") == "Chapter 5: Replication"
     assert _clean_title("Storage and Retrieval —") == "Storage and Retrieval"
+
+
+def test_blank_front_matter_does_not_become_the_title():
+    """Regression: a real book reported its title as "Untitled section".
+
+    `_clean_title` used to return that sentinel for anything that cleaned away
+    to nothing, and `_best_title` scans candidate lines through the same
+    function - so the first blank line in the front matter won.
+    """
+    from teaching_assistant.ingest.extract import RawDoc
+    from teaching_assistant.ingest.outline import _best_title
+
+    raw = RawDoc(
+        text="\n\n   \n\n\nFundamentals of Aerodynamics\n\nFifth Edition\n",
+        title=" . ",  # junk PDF metadata
+    )
+    assert _best_title(raw, "Fundamentals of Aerodynamics - John D. Anderson") == (
+        "Fundamentals of Aerodynamics"
+    )
+
+
+def test_title_falls_back_to_the_filename_when_the_text_offers_nothing():
+    from teaching_assistant.ingest.extract import RawDoc
+    from teaching_assistant.ingest.outline import _best_title
+
+    raw = RawDoc(text="\n\n\n\n", title="")
+    assert _best_title(raw, "Fundamentals of Aerodynamics - John D. Anderson") == (
+        "Fundamentals of Aerodynamics John D. Anderson"
+    )
+
+
+def test_clean_title_returns_empty_rather_than_a_placeholder():
+    assert _clean_title("   ") == ""
+    assert _clean_title(" . ") == ""
+    assert _clean_title("Replication") == "Replication"
+
+
+def test_a_heading_that_cleans_away_still_gets_a_segment_title(book_pdf):
+    # Segment titles keep the placeholder; only the scan path needed "" .
+    doc = _doc(book_pdf)
+    assert all(segment.title for segment in doc.segments)

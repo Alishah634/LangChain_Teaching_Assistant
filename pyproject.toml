@@ -28,6 +28,15 @@ dependencies = [
 
 [project.optional-dependencies]
 dev = ["pytest>=8.0"]
+# Providers other than Anthropic. Install the one you use, e.g.
+#   pip install -e ".[google]"
+google = ["langchain-google-genai>=2.0"]
+openai = ["langchain-openai>=0.2"]
+vertex = ["langchain-google-vertexai>=2.0"]
+bedrock = ["langchain-aws>=0.2"]
+groq = ["langchain-groq>=0.2"]
+mistral = ["langchain-mistralai>=0.2"]
+ollama = ["langchain-ollama>=0.2"]
 
 [project.scripts]
 ta = "teaching_assistant.cli:app"

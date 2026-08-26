@@ -8,6 +8,8 @@ structural contracts between stages are genuinely exercised.
 
 import json
 
+import pytest
+
 from pypdf import PdfReader
 
 from teaching_assistant.config import load_settings
@@ -148,3 +150,102 @@ def test_offline_runs_make_no_network_calls(tmp_path, book_pdf, monkeypatch):
     monkeypatch.setattr(research, "_snippet_search", explode)
     result = run(str(book_pdf), _settings(tmp_path))
     assert result.pack.research is not None
+
+
+def test_a_dead_api_key_stops_the_run_instead_of_grinding_through_every_chapter(
+    tmp_path, book_pdf, monkeypatch
+):
+    """Billing and credential failures fail identically on every call.
+
+    Working through a whole book against a dead key wastes the user's time and
+    buries the one line that explains the problem, so the first such error must
+    abort the run and cancel the chapters still queued.
+    """
+    from teaching_assistant.llm import FatalLLMError, _FakeBrain
+
+    attempts = {"drafts": 0}
+    real_structured = _FakeBrain.structured
+
+    def dead_key(self, schema, *, system, user, role="planner", **kwargs):
+        if schema.__name__ == "ChapterDraft":
+            attempts["drafts"] += 1
+            raise FatalLLMError("anthropic refused: Your credit balance is too low")
+        return real_structured(self, schema, system=system, user=user, role=role, **kwargs)
+
+    monkeypatch.setattr(_FakeBrain, "structured", dead_key)
+
+    settings = _settings(tmp_path)
+    with pytest.raises(FatalLLMError, match="credit balance"):
+        run(str(book_pdf), settings)
+
+    chapters = 6  # the fixture book
+    assert attempts["drafts"] < chapters, (
+        f"tried {attempts['drafts']} of {chapters} chapters; the queue should have been cancelled"
+    )
+
+
+def test_the_real_backend_classifies_a_billing_error_as_fatal(monkeypatch):
+    """`Brain` is what turns a provider error into a FatalLLMError."""
+    monkeypatch.setenv("ANTHROPIC_API_KEY", "sk-ant-not-real")
+    from teaching_assistant.config import load_settings as _load
+    from teaching_assistant.llm import Brain, FatalLLMError
+    from teaching_assistant.models import Flashcard
+
+    brain = Brain(_load())
+
+    def refuse(*args, **kwargs):
+        raise RuntimeError(
+            "Error code: 400 - {'error': {'message': 'Your credit balance is too low "
+            "to access the Anthropic API.'}}"
+        )
+
+    monkeypatch.setattr(Brain, "_invoke", refuse)
+    with pytest.raises(FatalLLMError) as caught:
+        brain.structured(Flashcard, system="s", user="u", role="writer")
+
+    message = str(caught.value)
+    assert "credit balance" in message
+    # It must also say how to keep going without paying.
+    assert "google:gemini" in message
+    assert "docs/MODELS.md" in message
+
+
+def test_a_transient_error_is_still_retried(monkeypatch):
+    """Rate limits and outages must not be mistaken for a dead account."""
+    monkeypatch.setenv("ANTHROPIC_API_KEY", "sk-ant-not-real")
+    from teaching_assistant.config import load_settings as _load
+    from teaching_assistant.llm import Brain, FatalLLMError, LLMError
+    from teaching_assistant.models import Flashcard
+
+    brain = Brain(_load())
+    calls = {"n": 0}
+
+    def rate_limited(*args, **kwargs):
+        calls["n"] += 1
+        raise RuntimeError("Error code: 429 - rate limit exceeded")
+
+    monkeypatch.setattr(Brain, "_invoke", rate_limited)
+    with pytest.raises(LLMError) as caught:
+        brain.structured(Flashcard, system="s", user="u", role="writer", retries=1)
+
+    assert not isinstance(caught.value, FatalLLMError)
+    assert calls["n"] == 2, "a transient error should be retried, not aborted"
+
+
+def test_fatal_errors_are_classified_apart_from_transient_ones():
+    from teaching_assistant.llm import _is_fatal
+
+    fatal = [
+        "Your credit balance is too low to access the Anthropic API",
+        "insufficient_quota: You exceeded your current quota",
+        "API key not valid. Please pass a valid API key.",
+        "401 Unauthorized",
+    ]
+    transient = [
+        "Error code: 429 - rate limit exceeded",
+        "Connection error",
+        "overloaded_error: server is busy",
+        "500 internal server error",
+    ]
+    assert all(_is_fatal(RuntimeError(m)) for m in fatal)
+    assert not any(_is_fatal(RuntimeError(m)) for m in transient)

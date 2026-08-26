@@ -7,6 +7,7 @@ the OpenAI API.
 
 Run `ta providers` to see what is available and what each one supports.
 
+- [Running it for free](#running-it-for-free)
 - [What a model actually has to do](#what-a-model-actually-has-to-do)
 - [Choosing a model](#choosing-a-model)
 - [Setup per provider](#setup-per-provider)
@@ -15,6 +16,57 @@ Run `ta providers` to see what is available and what each one supports.
 - [What you give up away from Anthropic](#what-you-give-up-away-from-anthropic)
 - [Running fully local](#running-fully-local)
 - [Troubleshooting by provider](#troubleshooting-by-provider)
+
+---
+
+## Running it for free
+
+Two genuinely free routes. Neither needs a paid account.
+
+### Google AI Studio (recommended)
+
+A free API key with a real free tier, and a 1M-token context window — which
+matters here, because the whole design rests on reading a chapter whole.
+
+```bash
+pip install -e ".[google]"                 # or: pip install langchain-google-genai
+```
+
+Get a key at **https://aistudio.google.com/apikey**, then in `.env`:
+
+```bash
+GOOGLE_API_KEY=...
+TA_PROVIDER=google
+TA_PLANNER_MODEL=google:gemini-2.5-flash
+TA_WRITER_MODEL=google:gemini-2.5-flash
+TA_CONCURRENCY=1
+```
+
+`TA_CONCURRENCY=1` matters: the free tier is rate-limited per minute, and the
+default of 4 will trip it on a long book. Current limits are at
+https://ai.google.dev/gemini-api/docs/rate-limits.
+
+For a better plan at the same price, use Pro for the handful of planning calls
+and Flash for the per-chapter volume:
+
+```bash
+TA_PLANNER_MODEL=google:gemini-2.5-pro     # ~4 calls per book
+TA_WRITER_MODEL=google:gemini-2.5-flash    # one call per chapter
+```
+
+Start with `--max-modules 2` on a large book to check the triage is targeting
+what you asked for before committing to the whole thing.
+
+### Ollama (free, local, private)
+
+No key, no account, no rate limits — but slower, and only as good as the model
+your hardware runs. See [running fully local](#running-fully-local).
+
+### Not free, but nearly
+
+Groq's free tier is fast; its context windows are smaller, so long chapters get
+split. OpenRouter carries some `:free` models via the `openai_compatible`
+provider.
 
 ---
 

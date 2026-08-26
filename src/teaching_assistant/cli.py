@@ -42,7 +42,7 @@ def _setup_logging(verbose: bool) -> None:
         datefmt="%H:%M:%S",
         handlers=[RichHandler(console=console, rich_tracebacks=True, show_path=verbose, markup=False)],
     )
-    for noisy in ("httpx", "httpcore", "urllib3", "anthropic", "primp"):
+    for noisy in ("httpx", "httpcore", "urllib3", "anthropic", "primp", "ddgs", "duckduckgo_search"):
         logging.getLogger(noisy).setLevel(logging.WARNING)
 
 
@@ -107,8 +107,15 @@ def study(
         goal, profile, level, hours, out, None, planner_model, writer_model, effort,
         concurrency, attempts, no_research, no_verify, no_pdf, force, max_guides, dry_run,
     )
+    from teaching_assistant.llm import FatalLLMError
+
     try:
         result = run(source, settings, _progress)
+    except FatalLLMError as exc:
+        # Already a full explanation with the ways out; do not bury it.
+        console.print()
+        console.print(str(exc), highlight=False)
+        raise typer.Exit(1) from exc
     except Exception as exc:  # noqa: BLE001 - the CLI reports, it does not traceback at the user
         console.print(f"\n[red]Failed:[/] {exc}")
         if verbose:
