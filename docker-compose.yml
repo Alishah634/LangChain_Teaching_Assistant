@@ -1,0 +1,29 @@
+# Home-server deployment: a watcher that runs 24/7 plus a browsable web view.
+#
+#   cp .env.example .env      # add your ANTHROPIC_API_KEY
+#   docker compose up -d
+#
+# Then drop a PDF into ./data/inbox, or add a link to ./data/inbox/links.txt,
+# and read the results at http://<server>:8777/
+
+services:
+  worker:
+    build: .
+    restart: unless-stopped
+    env_file: .env
+    volumes:
+      - ./data:/data
+    command:
+      - watch
+      - --interval=20
+      - --goal=Practical, job-usable knowledge
+      - --profile=both
+
+  web:
+    build: .
+    restart: unless-stopped
+    ports:
+      - "8777:8777"
+    volumes:
+      - ./data:/data
+    command: ["serve", "--host=0.0.0.0", "--port=8777"]

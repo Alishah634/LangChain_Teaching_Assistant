@@ -1,0 +1,25 @@
+# Optional companion unit: browse the generated study packs over your LAN.
+#
+#   sudo cp deploy/teaching-assistant-web.service /etc/systemd/system/
+#   sudo systemctl enable --now teaching-assistant-web
+#   then open http://<server>:8777/
+#
+# There is no authentication. Keep this on a trusted network, or put it behind
+# a reverse proxy that does the auth.
+
+[Unit]
+Description=Teaching Assistant - browse study packs
+After=network-online.target
+
+[Service]
+Type=simple
+User=%i
+WorkingDirectory=/opt/teaching-assistant
+ExecStart=/opt/teaching-assistant/.venv/bin/ta serve --out /srv/study/output --port 8777
+Restart=always
+RestartSec=10
+NoNewPrivileges=true
+ProtectSystem=full
+
+[Install]
+WantedBy=multi-user.target

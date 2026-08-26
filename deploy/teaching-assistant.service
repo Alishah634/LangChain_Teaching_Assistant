@@ -1,0 +1,40 @@
+# Watch the inbox and build study packs, forever.
+#
+#   sudo cp deploy/teaching-assistant.service /etc/systemd/system/
+#   sudo systemctl daemon-reload
+#   sudo systemctl enable --now teaching-assistant
+#   journalctl -u teaching-assistant -f
+#
+# Edit User, WorkingDirectory and the paths below to match your server.
+
+[Unit]
+Description=Teaching Assistant - build study packs from books and papers
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=%i
+WorkingDirectory=/opt/teaching-assistant
+EnvironmentFile=/opt/teaching-assistant/.env
+ExecStart=/opt/teaching-assistant/.venv/bin/ta watch \
+    --inbox /srv/study/inbox \
+    --out /srv/study/output \
+    --interval 20 \
+    --goal "Practical, job-usable knowledge" \
+    --profile both
+
+Restart=always
+RestartSec=15
+# The pipeline is network- and CPU-light but long-running; give it room.
+TimeoutStopSec=300
+KillSignal=SIGTERM
+
+# Basic hardening. Loosen if your inbox lives somewhere unusual.
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=full
+ReadWritePaths=/srv/study /opt/teaching-assistant
+
+[Install]
+WantedBy=multi-user.target
