@@ -179,3 +179,66 @@ def test_offline_backend_matches_the_real_one(monkeypatch):
     assert brain.provider_for("writer") is not None
     assert brain.model_for("writer")
     assert set(brain.models_used()) == {"planner", "writer"}
+
+
+# -- a model that does not exist ------------------------------------------
+
+
+def test_a_missing_model_is_fatal_not_retried_per_chapter():
+    """`model 'qwen2.5:14b' not found (404)` ground through 26 chapters twice
+    each before giving up. It fails identically every time - stop on the first."""
+    from teaching_assistant.llm import _is_fatal
+
+    assert _is_fatal(RuntimeError("model 'qwen2.5:14b' not found (status code: 404)"))
+    assert _is_fatal(RuntimeError("The model `gpt-9` does not exist or you do not have access"))
+
+
+def test_chapter_budget_shrinks_for_small_context_providers():
+    """A local model cannot take the 140,000-character chapter a hosted one can."""
+    from teaching_assistant.llm import PROVIDERS, chapter_budget
+
+    hosted, _ = chapter_budget(PROVIDERS["anthropic"])
+    local, local_chunk = chapter_budget(PROVIDERS["ollama"])
+    assert local < hosted
+    assert local_chunk < local
+
+
+def test_chapter_budget_is_overridable(monkeypatch):
+    from teaching_assistant.llm import PROVIDERS, chapter_budget
+
+    monkeypatch.setenv("TA_CHAPTER_CHARS", "20000")
+    assert chapter_budget(PROVIDERS["anthropic"])[0] == 20_000
+
+
+def test_ollama_gets_a_usable_context_window(monkeypatch):
+    """Ollama defaults to 2048 tokens, which silently truncates every chapter."""
+    monkeypatch.delenv("ANTHROPIC_API_KEY", raising=False)
+    from teaching_assistant.config import load_settings
+    from teaching_assistant.llm import Brain
+
+    brain = Brain(load_settings(planner_model="ollama:qwen2.5:14b", writer_model="ollama:qwen2.5:14b"))
+    # Constructing the client would hit the server (validate_model_on_init), so
+    # check the decision rather than the object.
+    assert brain.provider_for("writer").name == "ollama"
+    assert brain.provider_for("writer").max_input_chars < 140_000
+
+
+def test_ollama_model_check_reports_a_pull_command(monkeypatch):
+    import httpx
+
+    from teaching_assistant.llm import PROVIDERS, check_model_available
+
+    class FakeResponse:
+        def raise_for_status(self):
+            pass
+
+        def json(self):
+            return {"models": [{"name": "llama3.2:latest"}]}
+
+    monkeypatch.setattr(httpx, "get", lambda *a, **k: FakeResponse())
+    problem = check_model_available(PROVIDERS["ollama"], "qwen2.5:14b")
+    assert problem and "ollama pull qwen2.5:14b" in problem
+
+    assert check_model_available(PROVIDERS["ollama"], "llama3.2") is None
+    # Other providers are not probed.
+    assert check_model_available(PROVIDERS["anthropic"], "claude-opus-5") is None

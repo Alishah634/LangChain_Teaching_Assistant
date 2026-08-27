@@ -20,7 +20,7 @@ from concurrent.futures import ThreadPoolExecutor, as_completed
 from typing import Callable
 
 from teaching_assistant.config import Settings
-from teaching_assistant.llm import FatalLLMError, cached_system
+from teaching_assistant.llm import FatalLLMError, cached_system, chapter_budget
 from teaching_assistant.models import ChapterDraft, ChunkNotes, ResearchBrief, Segment, SourceDoc
 from teaching_assistant.prompts import stable_system
 
@@ -29,6 +29,8 @@ log = logging.getLogger(__name__)
 # Current models take a million tokens, so a whole chapter almost always fits in
 # one call - which reads far better than stitching slices together. Only genuinely
 # huge chapters take the map-reduce path.
+# Defaults for a large-context provider; the real values come from
+# `chapter_budget()`, which knows what the configured provider can take.
 SINGLE_CALL_CHARS = 140_000
 CHUNK_CHARS = 40_000
 CHUNK_OVERLAP = 1_500
@@ -71,11 +73,11 @@ def _chapter_text(full_text: str, segment: Segment) -> str:
     return full_text[segment.char_start : segment.char_end].strip()
 
 
-def _split(text: str) -> list[str]:
+def _split(text: str, chunk_chars: int = CHUNK_CHARS) -> list[str]:
     from langchain_text_splitters import RecursiveCharacterTextSplitter
 
     splitter = RecursiveCharacterTextSplitter(
-        chunk_size=CHUNK_CHARS,
+        chunk_size=chunk_chars,
         chunk_overlap=CHUNK_OVERLAP,
         separators=["\n\n\n", "\n\n", "\n", ". ", " "],
     )
@@ -105,8 +107,9 @@ def draft_chapter(
     )
     body = _chapter_text(full_text, segment)
     header = _header(source, segment)
+    single_call_chars, chunk_chars = chapter_budget(brain.provider_for("writer"))
 
-    if len(body) <= SINGLE_CALL_CHARS:
+    if len(body) <= single_call_chars:
         draft = brain.structured(
             ChapterDraft,
             system=system,
@@ -116,7 +119,7 @@ def draft_chapter(
         draft.segment_id = segment.id
         return draft
 
-    slices = _split(body)
+    slices = _split(body, chunk_chars)
     log.info("chapter %s is long (%d chars); reading it in %d slices", segment.id, len(body), len(slices))
 
     notes: list[tuple[int, ChunkNotes]] = []

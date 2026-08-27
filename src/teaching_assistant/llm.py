@@ -59,6 +59,10 @@ class Provider:
     server_web_search: bool = False      # provider-hosted web search tool
     base_url_env: str | None = None
     extra_kwargs: tuple[tuple[str, Any], ...] = ()
+    # Largest chapter, in characters, to send in a single call. Above this the
+    # chapter is read in slices. Roughly 4 characters per token, so 140,000 is
+    # ~35k tokens - fine for a million-token context, hopeless for a local model.
+    max_input_chars: int = 140_000
     notes: str = ""
 
 
@@ -117,6 +121,7 @@ PROVIDERS: dict[str, Provider] = {
         api_key_env=None,  # uses the AWS credential chain
         structured_method="function_calling",
         default_max_tokens=8_000,
+        max_input_chars=100_000,
         model_kwarg="model",
         notes="Any Bedrock model. Auth via the usual AWS credential chain.",
     ),
@@ -128,6 +133,7 @@ PROVIDERS: dict[str, Provider] = {
         api_key_env="GROQ_API_KEY",
         structured_method="json_schema",
         default_max_tokens=8_000,
+        max_input_chars=60_000,
         notes="Fast and cheap. Watch the context window on long chapters.",
     ),
     "mistral": Provider(
@@ -138,6 +144,7 @@ PROVIDERS: dict[str, Provider] = {
         api_key_env="MISTRAL_API_KEY",
         structured_method="function_calling",
         default_max_tokens=8_000,
+        max_input_chars=80_000,
     ),
     "ollama": Provider(
         name="ollama",
@@ -149,6 +156,8 @@ PROVIDERS: dict[str, Provider] = {
         default_max_tokens=8_000,
         max_tokens_kwarg="num_predict",
         base_url_env="OLLAMA_BASE_URL",
+        # Local models run with a small context; keep chapters well inside it.
+        max_input_chars=48_000,
         notes="Fully local and free. Needs a model that follows JSON schemas well.",
     ),
     "openai_compatible": Provider(
@@ -160,6 +169,7 @@ PROVIDERS: dict[str, Provider] = {
         structured_method="function_calling",
         default_max_tokens=8_000,
         base_url_env="OPENAI_COMPATIBLE_BASE_URL",
+        max_input_chars=60_000,
         notes="Anything speaking the OpenAI API: OpenRouter, Together, vLLM, LM Studio.",
     ),
 }
@@ -271,6 +281,12 @@ _FATAL_MARKERS = (
     "permission denied",
     "permission_denied",
     "access denied",
+    # A model that is not installed or not enabled fails the same way forever.
+    "not found",
+    "does not exist",
+    "model_not_found",
+    "unknown model",
+    "no such model",
 )
 
 # A daily quota is spent until tomorrow, so retrying is pointless - but it
@@ -298,7 +314,7 @@ def _is_fatal(exc: Exception) -> bool:
     ):
         return True
     status = getattr(exc, "status_code", None) or getattr(exc, "code", None)
-    return status in (401, 403)
+    return status in (401, 403, 404)
 
 
 def supports_adaptive(model: str) -> bool:
@@ -556,6 +572,15 @@ class Brain:
             kwargs["betas"] = [REFUSAL_FALLBACK_BETA]
             kwargs["model_kwargs"] = {"fallbacks": "default"}
 
+        if provider.name == "ollama":
+            # Ollama defaults to a 2048-token context, which silently truncates a
+            # chapter into uselessness. Size it to the input budget with room for
+            # the reply, unless the user has set their own.
+            kwargs["num_ctx"] = _env_int("TA_NUM_CTX", 32_768)
+            # Fail at construction with "model not found" rather than once per chapter.
+            if _supports_kwarg(chat_class, "validate_model_on_init"):
+                kwargs["validate_model_on_init"] = True
+
         for name, value in provider.extra_kwargs:
             kwargs.setdefault(name, value)
 
@@ -653,7 +678,9 @@ class Brain:
             except Exception as exc:  # noqa: BLE001
                 last_error = exc
                 if _is_fatal(exc):
-                    raise FatalLLMError(_fatal_message(self.provider_for(role), exc)) from exc
+                    raise FatalLLMError(
+                        _fatal_message(self.provider_for(role), exc, self.model_for(role))
+                    ) from exc
                 if self._method[role] == "json_schema" and self._is_structured_output_error(exc):
                     log.warning(
                         "%s rejected native structured output; falling back to tool calling for this run",
@@ -684,12 +711,14 @@ class Brain:
             response = self._invoke(runnable_for, messages, role)
         except Exception as exc:  # noqa: BLE001
             if _is_fatal(exc):
-                raise FatalLLMError(_fatal_message(self.provider_for(role), exc)) from exc
+                raise FatalLLMError(
+                        _fatal_message(self.provider_for(role), exc, self.model_for(role))
+                    ) from exc
             raise
         return _message_text(response)
 
 
-def _fatal_message(provider: Provider, exc: Exception) -> str:
+def _fatal_message(provider: Provider, exc: Exception, model: str = "") -> str:
     """Explain the failure and point at the ways out of it."""
     if _is_daily_quota(str(exc).lower()):
         return "\n".join(
@@ -711,6 +740,29 @@ def _fatal_message(provider: Provider, exc: Exception) -> str:
             ]
         )
 
+    message = str(exc).lower()
+    if "not found" in message or "does not exist" in message or "no such model" in message:
+        lines = [
+            f"{provider.name} does not have the model this run was configured to use:",
+            f"  {exc}",
+            "",
+        ]
+        if provider.name == "ollama":
+            lines += [
+                "Install it, then re-run the same command:",
+                f"  ollama pull {model or '<model>'}",
+                "",
+                "`ollama list` shows what you already have, and `ta doctor` checks this",
+                "before a run rather than after the first chapter fails.",
+            ]
+        else:
+            lines += [
+                "Check the model name against the provider's own list - names change,",
+                "and some need enabling on the account first. `ta providers` shows how",
+                "each provider is configured.",
+            ]
+        return "\n".join(lines)
+
     lines = [f"{provider.name} refused the request and will refuse every retry:", f"  {exc}", ""]
     if provider.name == "anthropic":
         lines.append("Add credit at https://console.anthropic.com/settings/billing")
@@ -730,6 +782,28 @@ def _fatal_message(provider: Provider, exc: Exception) -> str:
     return "\n".join(lines)
 
 
+def _env_int(name: str, default: int) -> int:
+    raw = os.environ.get(name)
+    if not raw:
+        return default
+    try:
+        return int(raw)
+    except ValueError:
+        log.warning("%s=%r is not a number; using %d", name, raw, default)
+        return default
+
+
+def chapter_budget(provider: Provider) -> tuple[int, int]:
+    """(largest single-call chapter, slice size) in characters, for this provider.
+
+    ``TA_CHAPTER_CHARS`` overrides it, which is how you tune for a local model
+    whose context you have made larger or smaller than the default.
+    """
+    single = _env_int("TA_CHAPTER_CHARS", provider.max_input_chars)
+    single = max(8_000, single)
+    return single, max(4_000, single // 3)
+
+
 def _env_provider() -> str:
     return os.environ.get("TA_PROVIDER", DEFAULT_PROVIDER).strip() or DEFAULT_PROVIDER
 
@@ -746,6 +820,33 @@ def _message_text(message: Any) -> str:
         elif isinstance(block, dict) and block.get("type") == "text":
             parts.append(block.get("text", ""))
     return "\n".join(p for p in parts if p).strip()
+
+
+def check_model_available(provider: Provider, model: str) -> str | None:
+    """Cheap pre-flight check. Returns a problem description, or None if fine.
+
+    Only Ollama is checked, because it is the one provider where a missing model
+    is both common and cheap to detect - and where discovering it mid-run costs
+    a whole book's worth of failed calls.
+    """
+    if provider.name != "ollama":
+        return None
+    base_url = os.environ.get(provider.base_url_env or "", "") or "http://localhost:11434"
+    try:
+        import httpx
+
+        response = httpx.get(f"{base_url.rstrip('/')}/api/tags", timeout=5.0)
+        response.raise_for_status()
+        installed = [m.get("name", "") for m in response.json().get("models", [])]
+    except Exception:  # noqa: BLE001 - a probe failure is not proof of anything
+        return f"could not reach Ollama at {base_url} - is `ollama serve` running?"
+
+    # Ollama reports "qwen2.5:14b"; a bare "qwen2.5" means the :latest tag.
+    wanted = model if ":" in model else f"{model}:latest"
+    if wanted in installed or model in installed:
+        return None
+    have = ", ".join(sorted(installed)[:6]) or "none"
+    return f"model {model!r} is not pulled (run: ollama pull {model}). Installed: {have}"
 
 
 def credential_problems(settings: Settings) -> list[str]:

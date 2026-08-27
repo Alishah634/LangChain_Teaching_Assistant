@@ -210,6 +210,8 @@ def doctor(verbose: bool = typer.Option(False, "--verbose", "-v")) -> None:
     from teaching_assistant.llm import (
         DEFAULT_PROVIDER,
         LLMError,
+        chapter_budget,
+        check_model_available,
         credential_problems,
         load_chat_class,
         parse_model_spec,
@@ -225,6 +227,7 @@ def doctor(verbose: bool = typer.Option(False, "--verbose", "-v")) -> None:
     def add(name: str, ok: bool, detail: str = "") -> None:
         table.add_row(name, f"[green]ok[/] {detail}" if ok else f"[red]missing[/] {detail}")
 
+    problems_extra: list[str] = []
     add("Python", sys.version_info >= (3, 10), f"{sys.version_info.major}.{sys.version_info.minor}")
     for module, label, hint in [
         ("pypdf", "pypdf (PDF reading)", "pip install -r requirements.txt"),
@@ -248,15 +251,17 @@ def doctor(verbose: bool = typer.Option(False, "--verbose", "-v")) -> None:
             continue
         try:
             load_chat_class(provider)
-            installed = True
-            detail = f"{provider.name}:{model}"
         except LLMError as exc:
-            installed = False
-            detail = str(exc)
-        add(f"{role} model", installed, detail)
+            add(f"{role} model", False, str(exc))
+            continue
+        # The package being importable does not mean the model exists.
+        unavailable = check_model_available(provider, model)
+        add(f"{role} model", unavailable is None, unavailable or f"{provider.name}:{model}")
+        if unavailable:
+            problems_extra.append(f"{role}: {unavailable}")
 
-    problems = credential_problems(settings)
-    add("Credentials", not problems, "; ".join(problems) if problems else "")
+    problems = credential_problems(settings) + problems_extra
+    add("Credentials", not credential_problems(settings), "; ".join(credential_problems(settings)) or "")
     add("Inbox", settings.inbox_dir.exists(), str(settings.inbox_dir))
     add("Output", settings.output_dir.exists(), str(settings.output_dir))
     console.print(table)
@@ -270,6 +275,11 @@ def doctor(verbose: bool = typer.Option(False, "--verbose", "-v")) -> None:
             f"Effort: [cyan]{settings.effort}[/]   "
             f"Attempts/module: [cyan]{settings.max_attempts}[/]   "
             f"Parallelism: [cyan]{settings.concurrency}[/]"
+        )
+        single, _ = chapter_budget(writer)
+        console.print(
+            f"Chapters over [cyan]{single:,}[/] characters are read in slices "
+            f"(set TA_CHAPTER_CHARS to change)."
         )
         missing = [
             name

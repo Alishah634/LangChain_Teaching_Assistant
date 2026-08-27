@@ -325,51 +325,88 @@ of the run the first time a provider rejects it.
 
 ## Running fully local
 
-It works, and it is genuinely free and private. Be realistic about the tradeoffs.
+Free, private, no quota. Slower, and only as good as the model your hardware
+runs — but it will finish a textbook, which a capped free tier will not.
 
-**Pick for context window first, parameters second.** A 32B model with 8k
-context is worse here than a 14B with 128k, because chapters that do not fit
-get sliced and the whole design is built on reading them whole.
-
-Known-good starting points: `qwen2.5:14b` or `qwen2.5:32b`, `llama3.3:70b` if
-you have the VRAM. Whatever you choose, it must follow JSON schemas reliably.
+### Setup
 
 ```bash
-ollama pull qwen2.5:14b
+pip install -e ".[ollama]"          # or: pip install langchain-ollama
+ollama pull qwen2.5:14b             # ~9 GB
 ```
+
 ```bash
 TA_PROVIDER=ollama
 TA_PLANNER_MODEL=ollama:qwen2.5:14b
 TA_WRITER_MODEL=ollama:qwen2.5:14b
-TA_CONCURRENCY=1        # one at a time; you have one GPU
-TA_MAX_TOKENS=8000
+TA_CONCURRENCY=1                    # one GPU, one request at a time
 ```
 
-Then extend the context window, because Ollama's default of 2048 is far too
-small — create a model with a larger one:
+Then **check it before running a whole book**:
 
 ```bash
-cat > Modelfile <<'EOF'
-FROM qwen2.5:14b
-PARAMETER num_ctx 32768
-EOF
-ollama create qwen2.5-32k -f Modelfile
+ta doctor
 ```
+
+`doctor` asks your Ollama server which models it actually has. A model you have
+not pulled shows as a red row with the exact `ollama pull` command — which is
+worth more than it sounds, because otherwise the failure appears once per
+chapter, deep into a run.
+
+### Context window
+
+Two things are handled for you:
+
+- **`num_ctx`** is set to 32,768 rather than Ollama's default of 2,048. The
+  default silently truncates a chapter to its first couple of pages, which
+  produces confident, plausible, wrong study material. Override with
+  `TA_NUM_CTX` if your hardware wants something different.
+- **Chapter size** is capped at 48,000 characters (~12k tokens) for local
+  models, against 140,000 for a hosted one. Longer chapters are read in slices
+  and merged. `ta doctor` prints the threshold; `TA_CHAPTER_CHARS` changes it.
+
+If you raise `TA_NUM_CTX`, raise `TA_CHAPTER_CHARS` with it — fewer slices means
+fewer calls and a better draft, but the chapter plus its reply must fit in the
+context with room to spare.
+
+### Picking a model
+
+**Context window first, parameter count second.** A 14B model with a 32k window
+beats a 32B with 8k here, because the whole design rests on reading a chapter
+whole.
+
+It must also follow JSON schemas reliably — every stage returns a validated
+object, some with 16 fields. This is the usual reason a small model fails.
+`qwen2.5:14b` is a reasonable starting point; `qwen2.5:32b` or `llama3.3:70b`
+if you have the VRAM.
+
+### What to expect
+
+A 400-page textbook is an overnight job, not an hour. Triage is the weakest
+part: smaller models hedge and mark everything "study", which is precisely the
+failure this tool exists to prevent. The audit stage catches thin material, but
+do not raise `--attempts` past 3 — if a local model cannot cover a chapter in
+three tries, more tries rarely help.
+
+**The hybrid is usually the better trade.** The planner runs about four times
+per book; the writer runs once per chapter. Paying for a strong planner costs
+very little and fixes the weakest part of a local setup, while the book's text
+still only goes to your local model:
+
 ```bash
-TA_WRITER_MODEL=ollama:qwen2.5-32k
+TA_PLANNER_MODEL=openai:gpt-5          # ~4 calls
+TA_WRITER_MODEL=ollama:qwen2.5:14b     # one per chapter, free
 ```
 
-**What to expect.** Slower — a 300-page book is an overnight job rather than an
-hour. Triage is the weakest part: smaller models hedge, so you get more chapters
-marked "study" than you should. The audit stage helps here, since it is a
-separate call that catches thin material, but do not raise `--attempts` beyond 3
-— if a local model cannot cover a chapter in three tries, more tries rarely fix it.
+### Prove it works first
 
-**The hybrid is usually the better trade.** The planner runs ~4 times per book.
-Paying for a strong one costs very little and fixes the weakest part of a local
-setup, while the book's actual text still only goes to your local writer model.
+Before committing a whole textbook to an overnight run, do a small one:
 
----
+```bash
+ta study https://arxiv.org/abs/1706.03762 --goal "understand attention" --max-modules 1
+```
+
+That exercises every stage end to end in a handful of requests.
 
 ## Troubleshooting by provider
 

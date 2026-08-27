@@ -17,6 +17,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import os
 import logging
 import shutil
 import time
@@ -136,16 +137,22 @@ def estimate_requests(doc: SourceDoc, settings: Settings) -> tuple[int, int]:
     Worth knowing before starting: free tiers are often capped per day, and
     finding that out at chapter 12 wastes the whole allowance.
     """
-    from teaching_assistant.drafts import CHUNK_CHARS, SINGLE_CALL_CHARS
+    from teaching_assistant.llm import DEFAULT_PROVIDER, PROVIDERS, chapter_budget, parse_model_spec
+
+    try:
+        provider, _ = parse_model_spec(settings.writer_model, os.environ.get("TA_PROVIDER", DEFAULT_PROVIDER))
+    except Exception:  # noqa: BLE001 - estimation must never block a run
+        provider = PROVIDERS[DEFAULT_PROVIDER]
+    single_call_chars, chunk_chars = chapter_budget(provider)
 
     drafts = 0
     for segment in doc.segments:
         length = segment.char_end - segment.char_start
-        if length <= SINGLE_CALL_CHARS:
+        if length <= single_call_chars:
             drafts += 1
         else:
             # Sliced chapters cost one call per slice plus one to merge them.
-            drafts += -(-length // CHUNK_CHARS) + 1
+            drafts += -(-length // chunk_chars) + 1
 
     modules = max(3, len(doc.segments) // 3)
     if settings.max_guides:
